@@ -17,14 +17,17 @@
 #include <cstddef>
 #include <cstdint>
 #include <utility>
+#include <vector>
 
 namespace esphome::flexit_sl4r {
 
 // --- Frame structure ---
 //   C3 b1 b2 b3 b4 TYPE b6 LEN [LEN data bytes] CK1 CK2
-// The checksum window is [5 .. 8+LEN). Validated against 23,708 sniffed bytes:
-// 766 frames, zero false C3 hits. Length + checksum is a safe frame detector.
+// The checksum window is [5 .. 8+LEN). C3 b1..b4 is the master's poll,
+// `C3 <node> 00 <ck1> <ck2>`, and it carries a checksum of its own. Length +
+// frame checksum is NOT enough to find frames: see FrameAssembler.
 static constexpr uint8_t FRAME_START = 0xC3;
+static constexpr uint8_t POLL_LENGTH = 5;           // C3 + node + 00 + the poll's own checksum
 static constexpr uint8_t FRAME_HEADER_LENGTH = 8;   // C3 + 4 address bytes + TYPE + b6 + LEN
 static constexpr uint8_t FRAME_LEN_OFFSET = 7;
 static constexpr uint8_t FRAME_CHECKSUM_START = 5;  // the checksum covers from TYPE onwards
@@ -78,6 +81,101 @@ inline size_t frame_total_length(const uint8_t *frame, size_t len) {
     return 0;
   return FRAME_HEADER_LENGTH + static_cast<size_t>(frame[FRAME_LEN_OFFSET]) + 2u;
 }
+
+// True if `data` starts with a genuine poll. The checksum is deterministic, so
+// this is exact: for node 4 it is `C3 04 00 C7 51` and nothing else.
+inline bool poll_header_ok(const uint8_t *data, size_t len) {
+  if (len < POLL_LENGTH || data[0] != FRAME_START || data[2] != 0x00)
+    return false;
+  const auto [s1, s2] = checksum(data, 3);
+  return s1 == data[3] && s2 == data[4];
+}
+
+// The poll addresses the CS50 is known to use: itself and the four panel slots.
+inline bool poll_node_known(uint8_t node) { return node >= 1 && node <= 5; }
+
+// --- Frame assembly ---
+// Turns the byte stream into frames, where a frame is a poll and the reply that
+// followed it.
+//
+// Two rules, and the absence of both was a bug that shipped until 2026-12-27:
+//
+//   1. A poll nobody answers is followed directly by the next poll. `C3` is not
+//      a frame type, so a C3 where TYPE belongs starts a NEW frame. Reading the
+//      two polls as one ten-byte frame (LEN = 0, and the second poll's own
+//      checksum fits!) swallows the header of the reply behind them, and that
+//      reply is lost. It cost about 2 % of everything the CS50 sent.
+//   2. The five bytes from C3 must be a genuine poll. With its header swallowed,
+//      the search for the next C3 ran through the orphaned reply's PAYLOAD, and
+//      any C3 in there was taken for a header: 6.1 and 24.4 degrees as a float
+//      (`33 33 C3 40` / `33 33 C3 41`), or the hour counter whenever its low
+//      byte is C3. What followed was often zeros or a real poll, both of which
+//      pass the frame checksum. That is where "node 0x41" came from.
+class FrameAssembler {
+ public:
+  enum class Event : uint8_t {
+    NONE,             // nothing complete yet
+    FRAME,            // frame() is a complete, checksum-valid frame
+    UNANSWERED_POLL,  // frame() is a five-byte poll that got no reply
+    DISCARDED,        // bytes thrown away: not a poll, bad length or bad checksum
+  };
+
+  Event feed(uint8_t byte) {
+    if (this->buffer_.empty() && byte != FRAME_START)
+      return Event::NONE;
+    this->buffer_.push_back(byte);
+    const size_t size = this->buffer_.size();
+
+    if (size < POLL_LENGTH)
+      return Event::NONE;
+
+    if (size == POLL_LENGTH) {
+      if (poll_header_ok(this->buffer_.data(), size))
+        return Event::NONE;
+      // Not a header. A real one may start among the bytes already collected,
+      // so continue from the next C3 rather than throwing all five away.
+      size_t next = 1;
+      while (next < size && this->buffer_[next] != FRAME_START)
+        next++;
+      this->buffer_.erase(this->buffer_.begin(), this->buffer_.begin() + static_cast<std::ptrdiff_t>(next));
+      return Event::DISCARDED;
+    }
+
+    if (size == POLL_LENGTH + 1u && byte == FRAME_START) {
+      this->frame_.assign(this->buffer_.begin(), this->buffer_.begin() + POLL_LENGTH);
+      this->buffer_.assign(1, FRAME_START);
+      return Event::UNANSWERED_POLL;
+    }
+
+    if (size < FRAME_HEADER_LENGTH)
+      return Event::NONE;
+    if (this->buffer_[FRAME_LEN_OFFSET] > FRAME_MAX_PAYLOAD) {
+      this->buffer_.clear();
+      return Event::DISCARDED;
+    }
+    if (size < frame_total_length(this->buffer_.data(), size))
+      return Event::NONE;
+
+    const bool ok = frame_checksum_ok(this->buffer_.data(), size);
+    if (ok)
+      this->frame_ = this->buffer_;
+    this->buffer_.clear();
+    return ok ? Event::FRAME : Event::DISCARDED;
+  }
+
+  // Forget the frame in progress - used when the poll was for us, since we do
+  // not hear our own reply.
+  void reset() { this->buffer_.clear(); }
+
+  // True while a frame is under way, i.e. the bus is not in a gap.
+  bool collecting() const { return !this->buffer_.empty(); }
+  // What the last FRAME or UNANSWERED_POLL consists of.
+  const std::vector<uint8_t> &frame() const { return this->frame_; }
+
+ private:
+  std::vector<uint8_t> buffer_;
+  std::vector<uint8_t> frame_;
+};
 
 // --- Status telegram field helpers ---
 

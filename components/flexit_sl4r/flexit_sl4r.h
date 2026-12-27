@@ -57,10 +57,8 @@ static constexpr uint32_t COMMAND_GIVE_UP_MS = 5000;
 static constexpr uint32_t ENUMERATION_TIMEOUT_MS = 30000;
 // --- General frame structure (measured; see PROTOCOL.md) ---
 //   C3 b1 b2 b3 b4 TYPE b6 LEN [LEN data bytes] CK1 CK2
-// The checksum window is [5 .. 8+LEN). Validated against 23,708 sniffed bytes:
-// 766 frames, zero false C3 hits. Length + checksum is therefore a safe frame
-// detector.
-
+// Assembled by FrameAssembler in protocol.h, which also explains why length +
+// checksum is not enough to find frames.
 
 // Value the CS50 reports for a sensor input that is not connected.
 static constexpr float SENSOR_DISCONNECTED = -55.0f;
@@ -321,11 +319,9 @@ class FlexitSL4RComponent final : public Component, public uart::UARTDevice {
   static std::pair<uint8_t, uint8_t> checksum_(const uint8_t *data, size_t len);
 
   // --- Frame assembly ---
-  // We collect from every 0xC3 and validate with length + checksum. If a frame
-  // fails it is discarded and we look for the next 0xC3 - a 0xC3 inside a
-  // payload then costs one wasted attempt rather than lasting desync.
-  bool collecting_frame_{false};
-  uint8_t frame_expected_{0};  // 0 = length not read yet
+  // Pure logic, in protocol.h. frame_ is the latest thing it completed: a frame,
+  // or a bare five-byte poll that nobody answered.
+  FrameAssembler assembler_;
   std::vector<uint8_t> frame_;
 
   // Status reception (filled by the frame parser for TYPE_STATUS with LEN=22)
@@ -416,6 +412,9 @@ class FlexitSL4RComponent final : public Component, public uart::UARTDevice {
   // Compares the current 0xC6 frame against the shadow and reports any word
   // that moved. Silent during the learning period.
   void watch_param_block_();
+
+  // Puts a poll that got no reply in the census, and reports an unknown node.
+  void note_unanswered_poll_();
 
   // Computes the signature of the frame currently in frame_.
   uint64_t frame_signature_() const;

@@ -14,11 +14,14 @@
 
 #include "../components/flexit_sl4r/protocol.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <initializer_list>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace esphome::flexit_sl4r;
@@ -330,6 +333,121 @@ static void test_boost_timer() {
 }
 
 // ---------------------------------------------------------------------------
+// Frame assembly: finding frames in a stream, rather than checking one.
+// ---------------------------------------------------------------------------
+using Bytes = std::vector<uint8_t>;
+using Event = FrameAssembler::Event;
+
+static Bytes join(std::initializer_list<Bytes> parts) {
+  Bytes out;
+  for (const auto &p : parts)
+    out.insert(out.end(), p.begin(), p.end());
+  return out;
+}
+
+// Everything the assembler completed, in order: frames and bare polls.
+static std::vector<std::pair<Event, Bytes>> assemble(const Bytes &stream, size_t *discarded = nullptr) {
+  std::vector<std::pair<Event, Bytes>> out;
+  FrameAssembler a;
+  for (const uint8_t byte : stream) {
+    const Event e = a.feed(byte);
+    if (e == Event::FRAME || e == Event::UNANSWERED_POLL)
+      out.emplace_back(e, a.frame());
+    if (e == Event::DISCARDED && discarded != nullptr)
+      (*discarded)++;
+  }
+  return out;
+}
+
+static void test_frame_assembly() {
+  section("frame assembly");
+
+  const Bytes poll1 = {0xC3, 0x01, 0x00, 0xC4, 0x4B};
+  const Bytes poll3 = {0xC3, 0x03, 0x00, 0xC6, 0x4F};
+  const Bytes poll4 = {0xC3, 0x04, 0x00, 0xC7, 0x51};
+  const Bytes idle4 = {0xC0, 0x04, 0x02, 0x22, 0x00, 0xE8, 0x1A};
+  // Register 0x1C at 04:36 on 2026-12-22, when the hour counter read 32451. Its
+  // last five bytes, C3 00 64 B9 73, are the start of both anomalies captured
+  // that morning - so this checksum is confirmed by the bus.
+  const Bytes hours = {0xC6, 0x01, 0x16, 0x20, 0x1C, 0x64, 0x0F, 0x00, 0x00, 0x00, 0x00, 0x01, 0x2C, 0x00,
+                       0x00, 0x00, 0x00, 0x01, 0x2C, 0x01, 0x2D, 0x7E, 0xC3, 0x00, 0x64, 0xB9, 0x73};
+
+  for (const auto &p : {poll1, poll3, poll4})
+    CHECK(poll_header_ok(p.data(), p.size()), "a real poll to node %u was rejected", p[1]);
+  const Bytes not_polls[] = {
+      {0xC3, 0x00, 0x64, 0xB9, 0x73},  // tail of the hour counter reply
+      {0xC3, 0x41, 0x00, 0x00, 0x00},  // 24.4 degrees, then a zero float: "node 0x41"
+      {0xC3, 0x40, 0x00, 0x00, 0x00},  // 6.1 degrees
+      {0xC3, 0x04, 0x00, 0xC7, 0x50},  // one bit off
+  };
+  for (const auto &p : not_polls)
+    CHECK(!poll_header_ok(p.data(), p.size()), "C3 %02X %02X %02X %02X passed for a poll", p[1], p[2], p[3], p[4]);
+  CHECK(!poll_header_ok(poll1.data(), 4), "a truncated poll was accepted");
+
+  {
+    // The bug itself: nobody answers for node 3, and the reply after the NEXT
+    // poll must still come through.
+    size_t discarded = 0;
+    const auto got = assemble(join({poll3, poll1, hours, poll4, idle4}), &discarded);
+    CHECK(got.size() == 3, "expected poll, frame, frame - got %zu items", got.size());
+    if (got.size() == 3) {
+      CHECK(got[0].first == Event::UNANSWERED_POLL && got[0].second == poll3, "the unanswered poll was not reported");
+      CHECK(got[1].first == Event::FRAME && got[1].second == join({poll1, hours}), "the reply after it was lost");
+      CHECK(got[2].first == Event::FRAME && got[2].second == join({poll4, idle4}), "the panel's reply was lost");
+    }
+    CHECK(discarded == 0, "%zu discards on clean traffic", discarded);
+  }
+  {
+    // Joining in the middle of that reply - at start-up, or after noise ate the
+    // header - must not turn its payload into a frame. The poll that follows is
+    // real, and so is its reply.
+    size_t discarded = 0;
+    const auto got = assemble(join({hours, poll4, idle4}), &discarded);
+    CHECK(got.size() == 1 && got[0].second == join({poll4, idle4}), "did not recover on the first real poll");
+    CHECK(discarded == 1, "the false header should count as one discard, got %zu", discarded);
+  }
+  {
+    // "Node 0x41", byte for byte as it was captured on 2026-08-20.
+    const auto got = assemble({0xC3, 0x41, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
+    CHECK(got.empty(), "24.4 degrees was read as a frame");
+  }
+  {
+    // A stray C3 right in front of a real poll: the five bytes are not a poll,
+    // but the last four are the start of one.
+    const auto got = assemble(join({{0xC3}, poll4, idle4}));
+    CHECK(got.size() == 1 && got[0].second == join({poll4, idle4}), "a stray C3 cost the frame behind it");
+  }
+  {
+    // Several polls in a row without a reply, as in the start-up round.
+    const auto got = assemble(join({poll3, poll3, poll4, idle4}));
+    CHECK(got.size() == 3 && got[2].second == join({poll4, idle4}), "back-to-back polls derailed the assembler");
+  }
+  {
+    // Corruption is discarded, counted, and costs only the damaged frame.
+    Bytes broken = idle4;
+    broken[3] ^= 0x01;
+    Bytes long_len = idle4;
+    long_len[2] = FRAME_MAX_PAYLOAD + 1;
+    size_t discarded = 0;
+    const auto got = assemble(join({poll4, broken, poll4, long_len, poll4, idle4}), &discarded);
+    CHECK(got.size() == 1 && got[0].second == join({poll4, idle4}), "did not recover after corrupted frames");
+    CHECK(discarded == 2, "expected 2 discards, got %zu", discarded);
+  }
+  {
+    // reset() forgets a frame in progress; collecting() tells whether one is.
+    FrameAssembler a;
+    CHECK(!a.collecting(), "collecting before the first byte");
+    for (const uint8_t byte : poll4)
+      a.feed(byte);
+    CHECK(a.collecting(), "not collecting after a poll");
+    a.reset();
+    CHECK(!a.collecting(), "still collecting after reset()");
+  }
+
+  CHECK(poll_node_known(1) && poll_node_known(5) && !poll_node_known(0) && !poll_node_known(0x41), "known nodes are 1-5");
+}
+
+// ---------------------------------------------------------------------------
 // 0xC6 words are BIG endian, and adjacent bytes are not always one number.
 // ---------------------------------------------------------------------------
 static void test_param_words() {
@@ -361,7 +479,10 @@ struct CaptureStats {
   size_t bytes = 0;
   size_t frames = 0;
   size_t status_telegrams = 0;
-  size_t resync_skips = 0;
+  size_t unanswered_polls = 0;
+  size_t discarded = 0;
+  size_t consumed = 0;         // bytes that ended up in a frame or a bare poll
+  bool all_types_known = true;  // anything else is a frame that is not one
   uint8_t setpoint_min = 0xFF, setpoint_max = 0;
   bool saw_nibbles_disagreeing = false;
   bool all_fan_levels_valid = true;
@@ -385,27 +506,34 @@ static bool read_hex_file(const char *path, std::vector<uint8_t> &out) {
   return true;
 }
 
-// The same rule the firmware uses: find 0xC3, trust LEN, verify the checksum,
-// and on failure advance a single byte rather than the whole claimed length.
-// A 0xC3 inside a payload is normal, so resynchronisation has to be cheap.
+static bool frame_type_known(uint8_t type) {
+  return type == TYPE_IDLE || type == TYPE_STATUS || type == TYPE_FLOAT || type == TYPE_INT || type == TYPE_PARAM;
+}
+
+// Runs the bytes through FrameAssembler, i.e. the firmware's own code.
+//
+// This used to be a scanner written for the test, "the same rule the firmware
+// uses". It was not the same rule: it retried from every byte, which the
+// firmware did not, and so found all the frames the firmware was losing.
 static CaptureStats scan(const std::vector<uint8_t> &data) {
   CaptureStats st;
   st.bytes = data.size();
-  size_t i = 0;
-  while (i < data.size()) {
-    if (data[i] != FRAME_START) {
-      i++;
-      continue;
+  FrameAssembler assembler;
+  for (const uint8_t byte : data) {
+    const auto event = assembler.feed(byte);
+    if (event == FrameAssembler::Event::DISCARDED)
+      st.discarded++;
+    if (event == FrameAssembler::Event::UNANSWERED_POLL) {
+      st.unanswered_polls++;
+      st.consumed += POLL_LENGTH;
     }
-    const size_t avail = data.size() - i;
-    const size_t total = frame_total_length(data.data() + i, avail);
-    if (total == 0 || total > avail || !frame_checksum_ok(data.data() + i, avail)) {
-      st.resync_skips++;
-      i++;
+    if (event != FrameAssembler::Event::FRAME)
       continue;
-    }
     st.frames++;
-    const uint8_t *f = data.data() + i;
+    const std::vector<uint8_t> &f = assembler.frame();
+    st.consumed += f.size();
+    if (!frame_type_known(f[FRAME_CHECKSUM_START]))
+      st.all_types_known = false;
     if (f[FRAME_CHECKSUM_START] == TYPE_STATUS && f[FRAME_LEN_OFFSET] == STATUS_DATA_LENGTH) {
       st.status_telegrams++;
       const uint8_t fan = f[FRAME_HEADER_LENGTH + 5];
@@ -426,9 +554,49 @@ static CaptureStats scan(const std::vector<uint8_t> &data) {
           st.setpoint_max = setpoint;
       }
     }
-    i += total;
   }
   return st;
+}
+
+// How many frames are really there? Tries every offset independently, with no
+// state to lose, so it cannot make the mistake it is here to catch.
+static size_t count_frames_exhaustively(const std::vector<uint8_t> &data) {
+  size_t n = 0;
+  for (size_t i = 0; i + FRAME_HEADER_LENGTH < data.size(); i++) {
+    const uint8_t *f = data.data() + i;
+    const size_t avail = data.size() - i;
+    if (poll_header_ok(f, avail) && frame_type_known(f[FRAME_CHECKSUM_START]) && frame_checksum_ok(f, avail))
+      n++;
+  }
+  return n;
+}
+
+// Overwrites `bytes` at `offset` into the payload of every reply that starts
+// with `start`, and fixes the checksum. Returns how many were changed.
+static size_t patch_replies(std::vector<uint8_t> &data, const std::vector<uint8_t> &start, size_t offset,
+                            const std::vector<uint8_t> &bytes) {
+  size_t n = 0;
+  for (size_t i = POLL_LENGTH; i + start.size() < data.size(); i++) {
+    if (!std::equal(start.begin(), start.end(), data.begin() + static_cast<std::ptrdiff_t>(i)))
+      continue;
+    if (!frame_checksum_ok(data.data() + i - POLL_LENGTH, data.size() - i + POLL_LENGTH))
+      continue;
+    std::copy(bytes.begin(), bytes.end(), data.begin() + static_cast<std::ptrdiff_t>(i + start.size() + offset));
+    const size_t window = 3u + data[i + 2];  // TYPE, node, LEN and the payload
+    const auto [s1, s2] = checksum(data.data() + i, window);
+    data[i + window] = s1;
+    data[i + window + 1] = s2;
+    n++;
+  }
+  return n;
+}
+
+static void check_nothing_lost(const char *what, const std::vector<uint8_t> &data) {
+  const CaptureStats st = scan(data);
+  const size_t expected = count_frames_exhaustively(data);
+  CHECK(st.frames == expected, "%s: the assembler found %zu of %zu frames", what, st.frames, expected);
+  CHECK(st.all_types_known, "%s: something that is not a frame was accepted as one", what);
+  CHECK(st.discarded == 0, "%s: %zu discards on a clean bus", what, st.discarded);
 }
 
 static void test_capture(const char *path, bool expect_boost, uint8_t expect_setpoint_low,
@@ -440,8 +608,8 @@ static void test_capture(const char *path, bool expect_boost, uint8_t expect_set
     return;
   }
   const CaptureStats st = scan(data);
-  std::printf("  %zu bytes, %zu frames (%zu status), %zu resync skips\n", st.bytes, st.frames, st.status_telegrams,
-              st.resync_skips);
+  std::printf("  %zu bytes, %zu frames (%zu status), %zu unanswered polls, %zu discarded\n", st.bytes, st.frames,
+              st.status_telegrams, st.unanswered_polls, st.discarded);
   if (st.setpoint_max != 0)
     std::printf("  setpoint range %u..%u C\n", st.setpoint_min, st.setpoint_max);
 
@@ -460,8 +628,22 @@ static void test_capture(const char *path, bool expect_boost, uint8_t expect_set
 
   // Frames should dominate the stream. If resynchronisation were broken we
   // would be skipping far more bytes than we consume.
-  const double consumed = static_cast<double>(st.bytes - st.resync_skips) / static_cast<double>(st.bytes);
+  const double consumed = static_cast<double>(st.consumed) / static_cast<double>(st.bytes);
   CHECK(consumed > 0.8, "only %.0f%% of the stream was consumed as frames", consumed * 100);
+
+  // The same traffic with the values that used to derail the parser: the hour
+  // counter at 32451 = 0x7EC3, and supply air at 24.4 and 6.1 degrees. None of
+  // them may cost a frame or invent one.
+  check_nothing_lost("as recorded", data);
+  auto hours = data;
+  CHECK(patch_replies(hours, {0xC6, 0x01, 0x16, 0x20, 0x1C}, 16, {0x7E, 0xC3}) > 10, "no hour counter to patch");
+  check_nothing_lost("hour counter 32451", hours);
+  auto warm = data;
+  CHECK(patch_replies(warm, {0xC2, 0x01, 0x1E, 0x20, 0x00}, 4, {0x33, 0x33, 0xC3, 0x41}) > 10, "no supply air to patch");
+  check_nothing_lost("supply air 24.4", warm);
+  auto cold = data;
+  patch_replies(cold, {0xC2, 0x01, 0x1E, 0x20, 0x00}, 4, {0x33, 0x33, 0xC3, 0x40});
+  check_nothing_lost("supply air 6.1", cold);
 
   if (expect_boost)
     CHECK(st.saw_nibbles_disagreeing, "expected the fan level nibbles to differ somewhere in this capture");
@@ -476,6 +658,7 @@ static void test_capture(const char *path, bool expect_boost, uint8_t expect_set
 int main(int argc, char **argv) {
   test_checksum();
   test_frame_validation();
+  test_frame_assembly();
   test_fan_level();
   test_fan_relays();
   test_boost_command();

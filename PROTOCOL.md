@@ -82,8 +82,11 @@ for (byte b : data) { s1 += b; s2 += s1; }
 ```
 
 ✅ Validated over 23,708 sniffed bytes: 766 frames, zero false positives.
-Length plus checksum is therefore a safe frame detector — you do not need to
-track bus state to find frame boundaries.
+
+**That is not the same as length plus checksum being a safe frame detector**, a
+conclusion this document drew until December 2026. An all-zero frame has a valid
+checksum, and so does the tail of a payload followed by a real poll. Both turn
+up in ordinary traffic. Check the five poll bytes too (§2.4).
 
 ### 2.4 Sniffer's view
 
@@ -97,6 +100,31 @@ C3 01 00 C4 4B   C1 01 16 20 0E  <22 data bytes>  <ck ck>
 
 This is why an 8-byte-header model appears to work for reading and then fails
 completely for writing.
+
+**An unanswered poll is where that model breaks for reading as well.** ✅ With
+nobody on node 3, the next poll follows directly:
+
+```
+C3 03 00 C6 4F   C3 01 00 C4 4B   C6 01 16 20 1C  <data>  <ck ck>
+└─ no reply ──┘  └── poll ─────┘  └── response ─────────────────┘
+```
+
+Read as one frame, the first ten bytes have `TYPE = C3`, `LEN = 0`, and a
+checksum that fits, since the second poll brings its own. The parser accepts
+them, and the response behind is left without its header and lost. Then the
+search for the next `C3` runs through that response's *payload*, where one can
+turn up by chance:
+
+| Payload | Value | What it was taken for |
+|---|---|---|
+| `… 7E C3 00 64 B9 73` + `C3 04 00 C7 51` | hour counter `0x1C[8]` = 32451 | an unknown frame type |
+| `33 33 C3 41 00 00 …` | 24.4 °C | a poll to node `0x41` |
+| `33 33 C3 40 00 00 …` | 6.1 °C | an all-zero frame |
+
+Two rules prevent all of it: a `C3` where `TYPE` belongs starts a new frame, and
+the five bytes from `C3` must be a genuine poll, `C3 <node> 00 <ck1> <ck2>`. Our
+own firmware had neither until 2026-12-27, and lost about 2 % of the responses:
+4 403 of 4 500 were decoded in the 2026-08-13 capture.
 
 ---
 
@@ -116,7 +144,7 @@ they are. ✅
 | 2, 3 | The two **CS 500** panel slots — polled forever, never answered here 🟡 |
 | 4 | **CS 50** panel 1 — our physical CI 50 ✅ |
 | 5 | **CS 50** panel 2 — where we answer 🟡 |
-| 0x41 (65) | Polled occasionally, unexplained — see below ❓ |
+| ~~0x41 (65)~~ | Not a node: 24.4 °C, misread by us — see below ✅ |
 
 **The manual explains the address space.** `Test → Informasjon → Kontrollpaneler`
 lists exactly four panel slots, in this order: *CS 500 panel 1, CS 500 panel 2,
@@ -151,34 +179,30 @@ physical panel to panel 2 and watched it appear on node 5, so that step is
 reasoning. It has no practical consequence — node 5 is free and answering on it
 works.
 
-**Node `0x41` is probably not a node at all.** ❓ It did not appear once in the
-95 s above, while nodes 2 and 3 each appeared six times, so whatever it is, it
-is rarer than a fifteen-second sweep. A third sighting, captured whole on
-2026-08-20 at 2 233 s after a cold boot, is what shifts the reading:
+**Node `0x41` was never a node.** ✅ It was 24.4 °C, read out of step. The
+supply air temperature is a little-endian float in register `0x00`, and it is
+followed by two zero floats:
 
 ```
-C3 41 00 00 00 00 00 00 00 00
+33 33 C3 41   00 00 00 00   00 00 00 00        24.4 °C, 0.0, 0.0
+      C3 41   00 00 00 00   00 00 00 00        "a poll to node 0x41"
 ```
 
-Everything after `C3 41` is zero, **and the checksum is not valid**. A genuine
-poll to node `0x41` would end `04 CB` — the poll checksum is deterministic and
-reproduces exactly for nodes 1–5 (`C4 4B`, `C5 4D`, `C6 4F`, `C7 51`, `C8 53`),
-so this is a check we can make with confidence. It is also the same shape as
-the rare all-zero signature the frame census has been counting separately,
-about once every few hours: the two mysteries are one mystery.
+Our own frame parser had lost its place and took the `C3` inside the
+temperature for the start of a poll; §2.4 explains how. The captured frame is
+exactly those ten bytes. 6.1 °C does the same thing with `C3 40`, and −6.1 °C
+with `C3 C0` — no other tenth of a degree between −20 and 60 contains a `C3`.
 
-A framing artefact — a collision, a break condition, or a mis-synchronised read
-of an idle line — fits this better than a hidden node does. Against that, the
-leading bytes are suspiciously stable for noise. Earlier notes described the
-sightings as *checksum-valid*, which this frame is not; those frames were not
-kept, so the discrepancy cannot be resolved now, and both readings stay open.
+The evidence is statistical as well as byte-exact: of the nine single anomalies
+the installation recorded from 23 August to 17 December 2026, all nine fell in
+an hour in which the supply air passed 24.4 or 6.1 °C. Only 7 % of all hours in
+that period did.
 
-Note also that no sighting can be read as evidence of *frequency*: they come
-from the anomaly log, which reports a signature only on its first appearance per
-boot. An early draft claimed it was "not repeated in the 21 hours that
-followed", which was an artefact of the detector, not an observation.
-
-It is harmless either way — we answer only for our own node.
+Two things in the earlier notes misled us, and are worth keeping in view. The
+bytes after `C3 41` were called a poll with an invalid checksum, which was the
+right observation: a genuine poll to `0x41` would end `04 CB`, so this was never
+a poll. And the leading bytes were called "suspiciously stable for noise", which
+they were — they were data.
 
 ### 3.2 Enumeration — and why it matters
 
@@ -1256,7 +1280,7 @@ Contributions that would settle these are very welcome; see the README.
 | 4 | Where is the afterheater's own 0–10 V duty (J5 pin 9,10)? | `[10]` is the leading candidate (§5.4). Against it: the element it gates is switched by a relay, binary at ~940 W, so a duty signal would have nothing to modulate on this unit |
 | 5 | Where is the equipment configuration? | A capture from a unit with **different equipment** — diffing two installations would expose it immediately |
 | 6 | What do the moving high-byte fields in `0xC6` mean? | One is now named: `0x00[0]`'s high byte is the afterheater setting (§5.2). Long-term logging for the rest |
-| 7 | Who is node `0x41`, polled once and never again? | A second sighting — anywhere. Any capture containing `C3 41` |
+| ~~7~~ | ~~Who is node `0x41`, polled once and never again?~~ | Settled 2026-12-27: nobody. It is 24.4 °C, misread (§3.1) |
 
 ---
 

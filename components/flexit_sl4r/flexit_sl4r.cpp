@@ -95,7 +95,7 @@ void FlexitSL4RComponent::loop() {
   // NOTE: the guard covers the transmit block ONLY. It used to be a `return`
   // here, and since poll mode is always on it also skipped the health check
   // below - which was the entire reason "communication OK" never went `on`.
-  if (!this->respond_to_polls_ && !this->tx_queue_.empty() && !this->collecting_frame_) {
+  if (!this->respond_to_polls_ && !this->tx_queue_.empty() && !this->assembler_.collecting()) {
     const uint32_t now = millis();
     if (now - this->last_rx_byte_ms_ >= BUS_IDLE_BEFORE_TX_MS) {
       this->send_queued_frame_();
@@ -206,7 +206,7 @@ void FlexitSL4RComponent::handle_incoming_byte_(uint8_t byte) {
     const auto hdr = this->source_header_();
     if (std::equal(hdr.begin(), hdr.end(), this->poll_window_.begin())) {
       this->poll_window_.fill(0);
-      this->collecting_frame_ = false;
+      this->assembler_.reset();
       this->last_poll_to_us_ms_ = millis();
       this->send_poll_response_();
       return;
@@ -219,47 +219,32 @@ void FlexitSL4RComponent::handle_incoming_byte_(uint8_t byte) {
   // had two bugs that together disabled reception entirely. The frame parser
   // already knows exactly when a telegram ends - that IS the gap - so
   // arbitration needs no byte reading of its own.
-  if (!this->collecting_frame_) {
-    if (byte != FRAME_START)
+  //
+  // The assembly itself lives in protocol.h, where it is tested against
+  // recorded bus traffic.
+  switch (this->assembler_.feed(byte)) {
+    case FrameAssembler::Event::NONE:
       return;
-    this->collecting_frame_ = true;
-    this->frame_expected_ = 0;
-    this->frame_.clear();
-  }
-
-  this->frame_.push_back(byte);
-
-  // The length byte sits at offset 7 and determines how much more to collect.
-  if (this->frame_expected_ == 0 && this->frame_.size() == FRAME_HEADER_LENGTH) {
-    const uint8_t len = this->frame_[FRAME_LEN_OFFSET];
-    if (len > FRAME_MAX_PAYLOAD) {
-      // Implausible length: this was a 0xC3 inside a payload, not a frame.
-      this->collecting_frame_ = false;
-      return;
-    }
-    this->frame_expected_ = FRAME_HEADER_LENGTH + len + 2;  // + CK1 CK2
-  }
-
-  if (this->frame_expected_ == 0 || this->frame_.size() < this->frame_expected_)
-    return;
-
-  this->collecting_frame_ = false;
-
-  const size_t data_end = this->frame_.size() - 2;
-  const auto [sum1, sum2] = checksum_(this->frame_.data() + FRAME_CHECKSUM_START, data_end - FRAME_CHECKSUM_START);
-  if (sum1 != this->frame_[data_end] || sum2 != this->frame_[data_end + 1]) {
-    // Discarded silently in the log - a 0xC3 inside a payload hits this branch
-    // quite normally - but COUNTED, so that real corruption is measurable.
-    // Without the counter a damaged bus is invisible, and you cannot tell
-    // whether our own transmissions are colliding with the CS50.
-    this->frames_discarded_++;
+    case FrameAssembler::Event::DISCARDED:
+      // Discarded silently in the log, but COUNTED, so that real corruption is
+      // measurable. Without the counter a damaged bus is invisible, and you
+      // cannot tell whether our own transmissions are colliding with the CS50.
+      this->frames_discarded_++;
 #ifdef USE_SENSOR
-    if (this->frames_discarded_sensor_ != nullptr)
-      this->frames_discarded_sensor_->publish_state(this->frames_discarded_);
+      if (this->frames_discarded_sensor_ != nullptr)
+        this->frames_discarded_sensor_->publish_state(this->frames_discarded_);
 #endif
-    return;
+      return;
+    case FrameAssembler::Event::UNANSWERED_POLL:
+      this->last_valid_frame_ms_ = millis();
+      this->frame_ = this->assembler_.frame();
+      this->note_unanswered_poll_();
+      return;
+    case FrameAssembler::Event::FRAME:
+      break;
   }
 
+  this->frame_ = this->assembler_.frame();
   this->last_valid_frame_ms_ = millis();
   this->dispatch_frame_();
 }
@@ -340,6 +325,15 @@ void FlexitSL4RComponent::dispatch_frame_() {
   // otherwise the whole startup would be noise.
   if (first_time && !decoded && millis() > ANOMALY_LEARN_MS)
     this->note_anomaly_("undecoded frame type");
+}
+
+void FlexitSL4RComponent::note_unanswered_poll_() {
+  // Nobody answers for the empty panel slots, so for the addresses we know this
+  // is everyday traffic: counted in the census, never reported. A poll to any
+  // OTHER node is what a new kind of device would look like, so that one is.
+  const bool known = poll_node_known(this->frame_[1]);
+  if (this->record_signature_(known) && !known && millis() > ANOMALY_LEARN_MS)
+    this->note_anomaly_("poll to unknown node");
 }
 
 uint64_t FlexitSL4RComponent::frame_signature_() const {
