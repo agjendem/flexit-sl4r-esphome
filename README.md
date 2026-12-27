@@ -496,8 +496,9 @@ first and last sighting, and mean interval. This exists because the anomaly log
 answers "did something new appear" and *cannot* answer "how often" — it reports
 a signature once and then stays quiet for every repeat. Reading "seen once,
 never again" out of it was a real mistake here once; the census is the fix.
-Shapes marked `?` are ones no decoder claimed — a poll to an unfamiliar node
-shows up there, which is exactly where you want to look.
+Shapes marked `?` are ones no decoder claimed. Polls nobody answered are counted
+too; the empty panel slots give a steady stream of those. A poll to an unfamiliar
+node is marked `?` and filed as an anomaly.
 
 The first 30 seconds after boot are a **learning period** in which the node
 learns the installation's normal repertoire of frame types without reporting.

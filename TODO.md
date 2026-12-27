@@ -68,19 +68,10 @@ here.
 
 ### The bus
 
-- [ ] **Who is node `0x41` (65)?** Checksum-valid polls to `0x41` have been
-      caught twice on 16 August, each a few minutes after our node restarted
-      (7.5 and 3.9 min). Until then the master had only been seen polling nodes
-      2, 3 and 5.
-      **Partly answered 2026-08-20: it is not a member of the poll round.** A
-      95 s raw capture, 30 h after our last boot, counted 2 125 polls to node 1,
-      545 to node 4, six each to nodes 2 and 3 (~15.2 s apart) — and **zero** to
-      `0x41`. So it is rarer than a fifteen-second sweep, which leaves "tied to
-      enumeration or to our restarts" as the live reading.
-      Still worth an hour of raw logging to catch one in the act. Note the
-      anomaly log cannot answer it: it reports a signature only on its first
-      appearance per boot, so it is blind to every repeat, and an early note
-      here wrongly read "seen twice" as evidence of rarity.
+- [x] ~~**Who is node `0x41` (65)?**~~ Nobody. It was 24.4 °C as a float
+      (`33 33 C3 41`), taken for a poll by our own parser after it lost sync
+      behind an unanswered poll. PROTOCOL.md §2.4 and §3.1; fixed by
+      `FrameAssembler` in `protocol.h`.
 
 ### Status telegram
 

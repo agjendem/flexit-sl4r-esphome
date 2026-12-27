@@ -2875,3 +2875,44 @@ aritmetikk: sjekksummen, rammesynkronisering, big-endian-ordsplitten i `0xC6`,
 nibbelhåndteringen i `[5]` og `[15]`, og byggingen av forseringskommandoen. Å
 kjøre lagrede opptak gjennom parseren og sjekke dekodede verdier ville fanget
 minst to av dagens feil før de nådde aggregatet. Lagt i TODO.
+
+---
+
+## Falsk rammesynk: «node 0x41» var 24,4 °C (2026-12-27)
+
+Anomaliloggen hadde to hendelser fra natt til 22. desember, 46 sekunder fra
+hverandre, og ingenting annet på seks og et halvt døgn:
+
+```
+[64937567 ms] undecoded frame type   C3 00 64 B9 73 C3 04 00 C7 51
+[64983103 ms] undecoded frame type   C3 00 64 B9 73 C3 03 00 C6 4F
+```
+
+Siste halvdel er ekte poller til node 4 og 3. Første halvdel er halen på svaret
+for register `0x1C`: timetelleren sto på 32451 = `0x7EC3`, neste ord er 100 =
+`00 64`, og `B9 73` er sjekksummen. Regnet ut på nytt med telleren satt inn i en
+ramme fra opptaket 14. august blir den nøyaktig `B9 73`. Rammetellingen viste 22
+og 16 forekomster mellom 04:36 og 05:30, og telleren gikk til 32451 kl. 04:36:14
+og videre kl. 05:36:33.
+
+**Årsaken er vår egen parser.** En poll ingen svarer på følges rett av neste
+poll, og de to ble lest som én ramme med `TYPE=C3` og `LEN=0`. Sjekksummen
+stemmer, for poll nummer to har sin egen. Svaret bak sto da igjen uten hode og
+gikk tapt, og letingen etter neste `C3` gikk gjennom nyttelasten.
+
+**Samme feil forklarer «node 0x41».** 24,4 °C er `33 33 C3 41` som flyttall, og
+i register `0x00` følges tilluften av to nullflyttall. 6,1 °C gir `C3 40` på
+samme måte. Alle ni enkelthopp i anomalitelleren fra 23. august til 17. desember
+falt i timer der tilluften var innom 6,1 eller 24,4 °C, mot 7 % av timene ellers
+(217 av 3037). Hoppene på +2 falt alle i timer med lavbyte `C3` i timetelleren,
+altså hver 256. driftstime, men bare første gang etter en omstart fordi loggen
+melder hver form én gang.
+
+**Hvorfor testene ikke tok den:** testskanneren var skrevet for testen og prøvde
+på nytt fra hver byte. Fastvaren kastet alt den hadde samlet. Testen fant derfor
+4500 rammer der fastvaren dekodet 4403. Nå kjører begge `FrameAssembler`, og
+antallet sjekkes mot en uttømmende telling.
+
+**Metodepoeng:** en gyldig sjekksum over tre byte er svakt bevis. Nuller har
+gyldig sjekksum, og halen av én melding pluss starten på en annen kan også ha
+det.
