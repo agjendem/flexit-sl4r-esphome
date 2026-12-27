@@ -2916,3 +2916,10 @@ antallet sjekkes mot en uttømmende telling.
 **Metodepoeng:** en gyldig sjekksum over tre byte er svakt bevis. Nuller har
 gyldig sjekksum, og halen av én melding pluss starten på en annen kan også ha
 det.
+
+**Målt etter flashing (2026-12-27, 160 s):** alle 15 svartyper fra CS50 kom
+214–215 ganger hver, med samme snittintervall på 745 ms. Før fiksen varierte
+intervallet fra 751 til 780 ms mellom registre som sendes i samme runde. Ingen
+anomalier og ingen forkastede rammer, mot rundt 30 forkastede i timen før.
+Ubesvarte poller til node 2 og 3 kom hvert 15,2. sekund, som i opptaket fra
+20. august.
